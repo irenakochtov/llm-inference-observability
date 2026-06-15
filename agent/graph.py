@@ -16,6 +16,7 @@ conditional router following the same shape.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -72,13 +73,48 @@ def _attach_schema(state: AgentState) -> dict:
 
 
 def _extract_sql(text: str) -> str:
-    """Pull a SQL statement out of an LLM reply, stripping markdown fences/prose.
+    """Pull a read-only SQL query out of an LLM reply."""
+    fenced = re.search(r"```(?:sql)?\s*(.*?)(?:```|$)", text, re.DOTALL | re.IGNORECASE)
+    candidate = fenced.group(1) if fenced else text
+    candidate = candidate.strip()
 
-    Intentionally simple: take the first ```sql ... ``` block if there is one,
-    otherwise the whole reply. You may need to harden this for your prompts.
+    # This assignment should execute read-only SQL only.
+    # Ignore CREATE/INSERT/UPDATE/DELETE text copied from the schema or prose.
+    match = re.search(r"\b(WITH|SELECT)\b", candidate, re.IGNORECASE)
+    if not match:
+        return "SELECT 1 WHERE 0;"
+
+    candidate = candidate[match.start():]
+
+    if ";" in candidate:
+        candidate = candidate.split(";", 1)[0] + ";"
+
+    return candidate.strip()
+
+
+def _extract_json(text: str) -> dict[str, Any]:
+    """Pull a small JSON object from an LLM reply.
+
+    The verifier is instructed to return JSON, but small local models may wrap it
+    in markdown or prose. This function tries to recover the first {...} block.
     """
-    fenced = re.search(r"```(?:sql)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
-    return (fenced.group(1) if fenced else text).strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    candidate = fenced.group(1).strip() if fenced else text.strip()
+
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", candidate, re.DOTALL)
+        if match:
+            try:
+                return json.loads(match.group(0))
+            except json.JSONDecodeError:
+                pass
+
+    return {
+        "ok": False,
+        "issue": f"Verifier did not return valid JSON: {text[:300]}",
+    }
 
 
 def generate_sql_node(state: AgentState) -> dict:
@@ -112,41 +148,87 @@ def execute_node(state: AgentState) -> dict:
 
 
 def verify_node(state: AgentState) -> dict:
-    """Decide whether state.execution plausibly answers state.question.
+    """Decide whether state.execution plausibly answers state.question."""
+    execution_text = state.execution.render() if state.execution is not None else "ERROR: no execution result"
 
-    Follow the generate_sql_node pattern: build messages from the VERIFY_*
-    prompts, call llm(), parse the reply. Ask the model for a small JSON object
-    like {"ok": bool, "issue": str} and parse it defensively - the model may
-    wrap it in prose or fences. state.execution.render() gives you a compact
-    view of the rows or error to feed into the prompt.
+    response = llm().invoke([
+        ("system", prompts.VERIFY_SYSTEM),
+        ("user", prompts.VERIFY_USER.format(
+            question=state.question,
+            schema=state.schema,
+            sql=state.sql,
+            execution=execution_text,
+        )),
+    ])
 
-    Return: {"verify_ok": <bool>, "verify_issue": <str>}.
-    What counts as "not plausible" is yours to define - see the Phase 3 targets
-    in the README.
-    """
-    raise NotImplementedError("Implement in Phase 3")
+    parsed = _extract_json(response.content)
+    ok = bool(parsed.get("ok", False))
+    issue = str(parsed.get("issue", ""))
+
+    if state.execution is not None and not state.execution.ok:
+        ok = False
+        issue = state.execution.error or issue or "SQL execution failed"
+
+    question_lower = state.question.lower()
+    sql_lower = state.sql.lower()
+
+    if state.execution is not None and state.execution.ok:
+        if state.execution.row_count == 0:
+            ok = False
+            issue = "SQL returned 0 rows, but the question likely expects data."
+
+        if state.execution.rows:
+            unique_rows = set(state.execution.rows)
+            if len(unique_rows) < state.execution.row_count and "distinct" not in sql_lower:
+                ok = False
+                issue = "SQL returned duplicate rows. Use DISTINCT to return unique results."
+
+        if "coordinate" in question_lower and not ("lat" in sql_lower and "lng" in sql_lower):
+            ok = False
+            issue = "Question asks for coordinates, but SQL does not select both lat and lng."
+
+    return {
+        "verify_ok": ok,
+        "verify_issue": issue,
+        "history": state.history + [{
+            "node": "verify",
+            "ok": ok,
+            "issue": issue,
+            "raw": response.content,
+        }],
+    }
 
 
 def revise_node(state: AgentState) -> dict:
-    """Produce a revised SQL query given state.verify_issue and the prior attempt.
+    """Produce a revised SQL query given the verifier issue and previous attempt."""
+    execution_text = state.execution.render() if state.execution is not None else "ERROR: no execution result"
 
-    Same shape as generate_sql_node, but the prompt should include the failing
-    SQL, its execution result, and the verifier's complaint so the model can fix
-    it. Bump the iteration counter the same way generate_sql_node does so the
-    loop terminates.
+    response = llm().invoke([
+        ("system", prompts.REVISE_SYSTEM),
+        ("user", prompts.REVISE_USER.format(
+            schema=state.schema,
+            question=state.question,
+            sql=state.sql,
+            execution=execution_text,
+            issue=state.verify_issue,
+        )),
+    ])
 
-    Return: {"sql": <str>, "iteration": state.iteration + 1, ...}.
-    """
-    raise NotImplementedError("Implement in Phase 3")
+    sql = _extract_sql(response.content)
+    return {
+        "sql": sql,
+        "iteration": state.iteration + 1,
+        "history": state.history + [{"node": "revise", "sql": sql}],
+    }
 
 
 def route_after_verify(state: AgentState) -> str:
-    """Conditional router: return "revise" to loop, "end" to terminate.
-
-    Two reasons to end: the verifier was happy (state.verify_ok), or you've hit
-    the iteration cap (state.iteration >= MAX_ITERATIONS). Otherwise, revise.
-    """
-    raise NotImplementedError("Implement in Phase 3")
+    """Return "revise" to loop, or "end" to terminate."""
+    if state.verify_ok:
+        return "end"
+    if state.iteration >= MAX_ITERATIONS:
+        return "end"
+    return "revise"
 
 
 # ---- Graph wiring -----------------------------------------------------
