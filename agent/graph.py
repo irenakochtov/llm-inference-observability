@@ -25,6 +25,15 @@ from typing import Any
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 
+try:
+    from langfuse import observe
+except Exception:  # noqa: BLE001
+    def observe(*args, **kwargs):
+        def decorator(fn):
+            return fn
+        return decorator
+
+
 from agent import prompts
 from agent.execution import ExecutionResult, execute_sql
 from agent.schema import render_schema
@@ -67,6 +76,7 @@ def llm() -> ChatOpenAI:
 
 # ---- Nodes ------------------------------------------------------------
 
+@observe(name="attach_schema")
 def _attach_schema(state: AgentState) -> dict:
     """Provided. Render the DB schema once at the start of the run."""
     return {"schema": render_schema(state.db_id)}
@@ -117,6 +127,7 @@ def _extract_json(text: str) -> dict[str, Any]:
     }
 
 
+@observe(name="generate_sql")
 def generate_sql_node(state: AgentState) -> dict:
     """Worked example - the other LLM nodes follow this same shape.
 
@@ -142,11 +153,13 @@ def generate_sql_node(state: AgentState) -> dict:
     }
 
 
+@observe(name="execute_sql")
 def execute_node(state: AgentState) -> dict:
     """Provided. Runs the SQL and stores the result."""
     return {"execution": execute_sql(state.db_id, state.sql)}
 
 
+@observe(name="verify")
 def verify_node(state: AgentState) -> dict:
     """Decide whether state.execution plausibly answers state.question."""
     execution_text = state.execution.render() if state.execution is not None else "ERROR: no execution result"
@@ -199,6 +212,7 @@ def verify_node(state: AgentState) -> dict:
     }
 
 
+@observe(name="revise")
 def revise_node(state: AgentState) -> dict:
     """Produce a revised SQL query given the verifier issue and previous attempt."""
     execution_text = state.execution.render() if state.execution is not None else "ERROR: no execution result"

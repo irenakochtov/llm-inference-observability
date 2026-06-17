@@ -19,9 +19,14 @@ def db_path(db_id: str) -> Path:
     return DB_DIR / f"{db_id}.sqlite"
 
 
-def _q(ident: str) -> str:
-    """Double-quote a SQL identifier, escaping any embedded quotes."""
-    return '"' + ident.replace('"', '""') + '"'
+def _q(ident: str | None) -> str:
+    """Double-quote a SQL identifier, escaping any embedded quotes.
+
+    SQLite introspection can return None for malformed/edge-case metadata.
+    Use an empty string instead of crashing the whole agent.
+    """
+    safe_ident = "" if ident is None else str(ident)
+    return '"' + safe_ident.replace('"', '""') + '"'
 
 
 @lru_cache(maxsize=32)
@@ -44,7 +49,8 @@ def render_schema(db_id: str) -> str:
             parts.append(f"\nCREATE TABLE {_q(t)} (")
             col_lines: list[str] = []
             for _cid, name, ctype, notnull, _dflt, pk in conn.execute(f"PRAGMA table_info({_q(t)})"):
-                line = f"  {_q(name)} {ctype}"
+                safe_ctype = "" if ctype is None else str(ctype)
+                line = f"  {_q(name)} {safe_ctype}"
                 if pk:
                     line += " PRIMARY KEY"
                 if notnull and not pk:

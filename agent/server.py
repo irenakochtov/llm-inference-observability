@@ -15,6 +15,15 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+try:
+    from langfuse import observe
+except Exception:  # noqa: BLE001
+    def observe(*args, **kwargs):
+        def decorator(fn):
+            return fn
+        return decorator
+
+
 load_dotenv()
 
 from agent.graph import AgentState, graph  # noqa: E402
@@ -53,11 +62,13 @@ def health() -> dict[str, str]:
 
 
 @app.post("/answer", response_model=AnswerResponse)
+@observe(name="agent_answer")
 def answer(req: AnswerRequest) -> AnswerResponse:
     state = AgentState(question=req.question, db_id=req.db)
     config: dict[str, Any] = {
         "callbacks": [_lf_handler] if _lf_handler is not None else [],
         "metadata": req.tags,
+        "tags": [f"{k}:{v}" for k, v in req.tags.items()],
     }
     try:
         final = graph.invoke(state, config=config)
